@@ -1,0 +1,97 @@
+// Grafana Alloy — single pipeline for the Open MCT stack.
+//   • Faro (browser)         -> logs to Loki, traces to Tempo + span metrics
+//   • OTLP (YAMCS Java agent, // k6)  -> traces to Tempo + span metrics, metrics, logs
+//   • Docker container logs   -> Loki
+// Span metrics (traces_spanmetrics_*) are what LoadLoop's extract_profile.py reads.
+
+logging { level = "info" }
+
+// ── Browser telemetry (Grafana Faro) ────────────────────────────────
+faro.receiver "openmct" {
+  server {
+    listen_address       = "0.0.0.0"
+    listen_port          = 12347
+    cors_allowed_origins = ["*"]
+  }
+  output {
+    logs   = [loki.write.default.receiver]
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+// ── OTLP in: YAMCS Java agent + k6 -o opentelemetry ─────────────────
+otelcol.receiver.otlp "in" {
+  grpc { endpoint = "0.0.0.0:4317" }
+  http { endpoint = "0.0.0.0:4318" }
+  output {
+    traces  = [otelcol.processor.batch.default.input]
+    metrics = [otelcol.exporter.prometheus.default.input]
+    logs    = [otelcol.exporter.loki.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [
+      otelcol.connector.spanmetrics.default.input,
+      otelcol.exporter.otlp.tempo.input,
+    ]
+  }
+}
+
+// ── RED / span metrics (endpoint mix, rate, latency by route + env) ──
+otelcol.connector.spanmetrics "default" {
+  namespace               = "traces_spanmetrics"
+  aggregation_temporality = "CUMULATIVE"
+  metrics_flush_interval  = "15s"
+
+  dimension { name = "http.route" }
+  dimension { name = "deployment.environment" }
+
+  histogram {
+    explicit { buckets = ["5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1s", "2s", "5s"] }
+  }
+
+  output { metrics = [otelcol.exporter.prometheus.default.input] }
+}
+
+// ── Exporters ───────────────────────────────────────────────────────
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls { insecure = true }
+  }
+}
+
+otelcol.exporter.prometheus "default" {
+  forward_to = [prometheus.remote_write.default.receiver]
+}
+prometheus.remote_write "default" {
+  endpoint { url = "http://prometheus:9090/api/v1/write" }
+}
+
+otelcol.exporter.loki "default" {
+  forward_to = [loki.write.default.receiver]
+}
+loki.write "default" {
+  endpoint { url = "http://loki:3100/loki/api/v1/push" }
+}
+
+// ── Docker container logs -> Loki ───────────────────────────────────
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+discovery.relabel "docker" {
+  targets = []
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+loki.source.docker "default" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.docker.rules
+  forward_to    = [loki.write.default.receiver]
+}

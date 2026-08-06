@@ -1,0 +1,192 @@
+diff --git a/apache/openmct.conf b/apache/openmct.conf
+index 5e713e6..233e2e0 100644
+--- a/apache/openmct.conf
++++ b/apache/openmct.conf
+@@ -13,12 +13,27 @@
+ 		Require valid-user
+ 	</Directory>
+ 
+-	ErrorLog logs/openmct-error.log
+-	CustomLog logs/openmct-access.log combined
++	# Ship logs to the container's stdout/stderr so Grafana Alloy can scrape
++	# them into Loki. The JSON access-log format gives structured fields
++	# (method, path, status, duration) that Loki can parse with | json.
++	LogFormat "{ \"time\":\"%{%Y-%m-%dT%H:%M:%S}t\", \"remote\":\"%a\", \"method\":\"%m\", \"path\":\"%U\", \"query\":\"%q\", \"status\":%>s, \"bytes\":%B, \"duration_us\":%D, \"referer\":\"%{Referer}i\", \"ua\":\"%{User-Agent}i\" }" loadloop_json
++	ErrorLog /proc/self/fd/2
++	CustomLog /proc/self/fd/1 loadloop_json
+ 
+ 	RequestHeader set "X-Forwarded-Proto" expr=%{REQUEST_SCHEME}
+ 	ProxyErrorOverride Off
+ 
++	# ── Grafana Faro collector endpoint ──────────────────────────────
++	# Same-origin path the browser posts telemetry to; proxied to the Alloy
++	# faro.receiver. No auth (telemetry ingest), and excluded from the
++	# valid-user requirement on DocumentRoot below.
++	<Location "/faro">
++		Require all granted
++		Satisfy any
++		ProxyPass "http://alloy:12347"
++		ProxyPassReverse "http://alloy:12347"
++	</Location>
++
+ 	<Location "/couchdb">
+ 		AuthType Basic
+ 		AuthName "Restricted CouchDB Access"
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 44f8c2e..d4e2e14 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -45,9 +45,88 @@ services:
+       - "host.docker.internal:host-gateway"
+     depends_on:
+     - yamcs
++
++  # ── Observability stack ─────────────────────────────────────────────
++  alloy:
++    image: grafana/alloy:latest
++    command:
++      - run
++      - --server.http.listen-addr=0.0.0.0:12345
++      - --storage.path=/var/lib/alloy/data
++      - /etc/alloy/config.alloy
++    volumes:
++      - ./observability/alloy/config.alloy:/etc/alloy/config.alloy
++      - /var/run/docker.sock:/var/run/docker.sock:ro
++    ports:
++      - '12345:12345'   # Alloy UI
++      - '12347:12347'   # Faro receiver (also proxied via Apache /faro)
++      - '4317:4317'     # OTLP gRPC (YAMCS agent, k6)
++      - '4318:4318'     # OTLP HTTP
++    networks:
++      - docker_openmct_link
++
++  tempo:
++    image: grafana/tempo:latest
++    command: [ "-config.file=/etc/tempo.yaml" ]
++    volumes:
++      - ./observability/tempo/tempo.yaml:/etc/tempo.yaml
++      - tempo-data:/var/tempo
++    ports:
++      - '3200:3200'
++    networks:
++      - docker_openmct_link
++
++  loki:
++    image: grafana/loki:latest
++    command: [ "-config.file=/etc/loki/loki-config.yaml" ]
++    volumes:
++      - ./observability/loki/loki-config.yaml:/etc/loki/loki-config.yaml
++      - loki-data:/loki
++    ports:
++      - '3100:3100'
++    networks:
++      - docker_openmct_link
++
++  prometheus:
++    image: prom/prometheus:latest
++    command:
++      - --config.file=/etc/prometheus/prometheus.yml
++      - --web.enable-remote-write-receiver
++      - --enable-feature=native-histograms
++    volumes:
++      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
++      - prometheus-data:/prometheus
++    ports:
++      - '9090:9090'
++    networks:
++      - docker_openmct_link
++
++  grafana:
++    image: grafana/grafana:latest
++    environment:
++      - GF_AUTH_ANONYMOUS_ENABLED=true
++      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
++      - GF_FEATURE_TOGGLES_ENABLE=traceToMetrics
++    volumes:
++      - ./observability/grafana/provisioning:/etc/grafana/provisioning
++      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards
++      - grafana-data:/var/lib/grafana
++    ports:
++      - '3000:3000'
++    depends_on:
++      - prometheus
++      - tempo
++      - loki
++    networks:
++      - docker_openmct_link
++
+ volumes:
+   couchdb-data:
+   openmct-dist:
++  tempo-data:
++  loki-data:
++  prometheus-data:
++  grafana-data:
+ networks:
+   docker_openmct_link:
+     name: docker_openmct_link
+diff --git a/openmct/index.html b/openmct/index.html
+index 757ac52..68dcbc4 100644
+--- a/openmct/index.html
++++ b/openmct/index.html
+@@ -21,6 +21,29 @@
+ <html>
+ <head>
+     <title>Open MCT - Quickstart</title>
++
++    <!-- ── Grafana Faro browser telemetry ──────────────────────────────
++         Captures Web Vitals, JS errors, console, and fetch/XHR traces and
++         POSTs them same-origin to /faro/collect, which Apache proxies to the
++         Grafana Alloy faro.receiver. Loaded before Open MCT so TracingInstrumentation
++         wraps the app's own requests (traceparent propagates to YAMCS). -->
++    <script>
++      window.__initFaro = function () {
++        if (!window.GrafanaFaroWebSdk || !window.GrafanaFaroWebTracing) return;
++        window.GrafanaFaroWebSdk.initializeFaro({
++          url: window.location.origin + '/faro/collect',
++          app: { name: 'openmct-frontend', version: '1.0.0', environment: 'prod' },
++          instrumentations: [
++            ...window.GrafanaFaroWebSdk.getWebInstrumentations({ captureConsole: true }),
++            new window.GrafanaFaroWebTracing.TracingInstrumentation(),
++          ],
++        });
++      };
++    </script>
++    <script src="https://cdn.jsdelivr.net/npm/@grafana/faro-web-sdk@2.9.0/dist/bundle/faro-web-sdk.iife.js"></script>
++    <script src="https://cdn.jsdelivr.net/npm/@grafana/faro-web-tracing@2.9.0/dist/bundle/faro-web-tracing.iife.js" onload="window.__initFaro()"></script>
++    <!-- ──────────────────────────────────────────────────────────────── -->
++
+     <script src="/node_modules/openmct/dist/openmct.js"></script>
+     <script src="/openmct-yamcs.js"></script>
+     <script src="/openmct-quickstart.js" defer></script>
+diff --git a/yamcs/Dockerfile b/yamcs/Dockerfile
+index 3fc912d..0c6050f 100644
+--- a/yamcs/Dockerfile
++++ b/yamcs/Dockerfile
+@@ -24,5 +24,26 @@ RUN sed -i '/args:/a \      contextPath: "/yamcs"' /yamcs/quickstart/src/main/ya
+ # Update the yamcs.yaml configuration file
+ RUN sed -i '/allowCredentials: false/a \ \ \ \ \ \ maxContentLength: 20000000\n\ \ \ \ \ \ webSocket:\n\ \ \ \ \ \ \ \ writeBufferWaterMark: { low: 32768, high: 160000000 }' /yamcs/quickstart/src/main/yamcs/etc/yamcs.yaml
+ 
++# ── OpenTelemetry Java agent (zero-code instrumentation) ──────────────
++# YAMCS runs on Netty; the agent auto-produces server spans for inbound HTTP
++# and propagates W3C traceparent, so browser (Faro) traces join YAMCS spans.
++RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
++    && rm -rf /var/lib/apt/lists/* \
++    && mkdir -p /opt/otel \
++    && curl -sSL -o /opt/otel/opentelemetry-javaagent.jar \
++       https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/latest/download/opentelemetry-javaagent.jar
++
++# JAVA_TOOL_OPTIONS is picked up by the JVM that `mvn yamcs:run` forks.
++# (It also attaches to Maven's own JVM; OTEL_SERVICE_NAME keeps the real
++#  service named correctly. Pin the agent version above for reproducibility.)
++ENV JAVA_TOOL_OPTIONS="-javaagent:/opt/otel/opentelemetry-javaagent.jar"
++ENV OTEL_SERVICE_NAME=yamcs
++ENV OTEL_RESOURCE_ATTRIBUTES=deployment.environment=prod,service.namespace=openmct
++ENV OTEL_EXPORTER_OTLP_ENDPOINT=http://alloy:4318
++ENV OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
++ENV OTEL_TRACES_EXPORTER=otlp
++ENV OTEL_METRICS_EXPORTER=otlp
++ENV OTEL_LOGS_EXPORTER=otlp
++
+ # Command to run Yamcs
+ CMD ["sh", "-c", "cd /yamcs/quickstart && mvn yamcs:run"]

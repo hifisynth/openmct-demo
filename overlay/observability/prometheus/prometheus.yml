@@ -1,0 +1,18 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  # Alloy's own metrics (optional visibility into the pipeline)
+  - job_name: alloy
+    static_configs:
+      - targets: ['alloy:12345']
+
+  # YAMCS already ships the yamcs-prometheus plugin; scrape it directly too.
+  - job_name: yamcs
+    metrics_path: /yamcs/api/metrics
+    static_configs:
+      - targets: ['yamcs:8090']
+
+# Span metrics arrive via remote-write from Alloy
+# (enable --web.enable-remote-write-receiver on the Prometheus container).

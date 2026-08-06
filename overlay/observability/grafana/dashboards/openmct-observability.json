@@ -1,0 +1,87 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "title": "Open MCT — Telemetry (RED + Frontend + Logs)",
+  "uid": "openmct-observability",
+  "tags": ["openmct", "otel", "faro", "yamcs"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "templating": {
+    "list": [
+      {
+        "name": "env",
+        "type": "custom",
+        "query": "prod,loadtest",
+        "current": { "text": "prod", "value": "prod" },
+        "options": [
+          { "text": "prod", "value": "prod", "selected": true },
+          { "text": "loadtest", "value": "loadtest", "selected": false }
+        ]
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "row", "title": "RED — request rate, errors, duration (from span metrics)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "type": "timeseries", "title": "Request rate by route — env=$env",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{
+        "expr": "sum by (http_route) (rate(traces_spanmetrics_calls_total{deployment_environment=\"$env\", span_kind=\"SPAN_KIND_SERVER\"}[$__rate_interval]))",
+        "legendFormat": "{{http_route}}"
+      }]
+    },
+    {
+      "type": "timeseries", "title": "p95 latency by route — env=$env",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{
+        "expr": "histogram_quantile(0.95, sum by (le, http_route) (rate(traces_spanmetrics_latency_bucket{deployment_environment=\"$env\"}[$__rate_interval])))",
+        "legendFormat": "{{http_route}}"
+      }]
+    },
+    {
+      "type": "piechart", "title": "Endpoint mix — env=$env (the usage profile)",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 9 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{
+        "expr": "sum by (http_route) (rate(traces_spanmetrics_calls_total{deployment_environment=\"$env\", span_kind=\"SPAN_KIND_SERVER\"}[$__rate_interval]))",
+        "legendFormat": "{{http_route}}"
+      }]
+    },
+    {
+      "type": "stat", "title": "Error rate — env=$env",
+      "gridPos": { "h": 8, "w": 4, "x": 8, "y": 9 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 0.01 } ] } } },
+      "targets": [{
+        "expr": "sum(rate(traces_spanmetrics_calls_total{deployment_environment=\"$env\", status_code=\"STATUS_CODE_ERROR\"}[$__rate_interval])) / clamp_min(sum(rate(traces_spanmetrics_calls_total{deployment_environment=\"$env\"}[$__rate_interval])), 1)"
+      }]
+    },
+    {
+      "type": "timeseries", "title": "Browser Web Vitals — LCP p75 (Faro)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 9 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Faro forwards Web Vitals as OTLP; if not present as metrics, explore them in Loki (app=openmct-frontend).",
+      "targets": [{
+        "expr": "histogram_quantile(0.75, sum by (le) (rate(traces_spanmetrics_latency_bucket{service_name=\"openmct-frontend\"}[$__rate_interval])))",
+        "legendFormat": "frontend p75"
+      }]
+    },
+    {
+      "type": "row", "title": "Logs (Loki) — Apache access + YAMCS + Faro events",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 }
+    },
+    {
+      "type": "logs", "title": "Container logs",
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 18 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "targets": [{ "expr": "{container=~\"apache|yamcs|couchdb|openmct-quickstart-.*\"}" }],
+      "options": { "showTime": true, "wrapLogMessage": true, "dedupStrategy": "none" }
+    }
+  ]
+}
