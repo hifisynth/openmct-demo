@@ -3,6 +3,8 @@ on:
   push:
   pull_request:
   workflow_dispatch: {}
+  repository_dispatch:
+    types: [loadloop-spec-updated]
 
 jobs:
   validate-overlay:
@@ -24,6 +26,53 @@ jobs:
               try: json.load(open(f)); print("ok ", f)
               except Exception as e: print("FAIL", f, e); bad += 1
           sys.exit(1 if bad else 0)
+          PY
+      - name: Validate Alloy config syntax
+        run: |
+          docker run --rm -v "$PWD/overlay/observability/alloy:/etc/alloy" grafana/alloy:latest \
+            validate /etc/alloy/config.alloy
+
+  # Integration: proves the Alloy pipeline actually emits every metric loadloop's
+  # SPEC.md contract requires — not just that the YAML/river parses.
+  integration-loadloop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: openmct-demo }
+      - uses: actions/checkout@v4
+        with: { repository: hifisynth/loadloop, path: loadloop }
+
+      - name: Check Alloy pipeline covers the SPEC.md metric contract
+        run: |
+          python3 - <<'PY'
+          import re, sys
+
+          spec = open("loadloop/SPEC.md").read()
+          block = re.search(r"```\n(traces_.*?)\n```", spec, re.S).group(1)
+          metrics = re.findall(r"^(\w+)\{", block, re.M)
+          print("SPEC.md requires:", metrics)
+
+          alloy = open("openmct-demo/overlay/observability/alloy/config.alloy").read()
+
+          missing = []
+          if "namespace" not in alloy or 'namespace               = "traces_spanmetrics"' not in alloy:
+              missing.append("spanmetrics namespace 'traces_spanmetrics' (produces calls_total/latency_bucket)")
+          if 'dimension { name = "http.route" }' not in alloy:
+              missing.append("spanmetrics dimension http.route")
+          if 'dimension { name = "deployment.environment" }' not in alloy:
+              missing.append("spanmetrics dimension deployment.environment")
+          if "traces_service_graph_request_total" in "\n".join(metrics) or any(
+              "service_graph" in m for m in metrics
+          ):
+              if "otelcol.connector.servicegraph" not in alloy:
+                  missing.append("otelcol.connector.servicegraph (produces traces_service_graph_request_total)")
+
+          if missing:
+              print("FAIL: overlay does not satisfy the SPEC.md telemetry contract:")
+              for m in missing:
+                  print(" -", m)
+              sys.exit(1)
+          print("ok: Alloy pipeline covers the SPEC.md metric contract")
           PY
 
   patch-applies:

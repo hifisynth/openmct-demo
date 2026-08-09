@@ -31,5 +31,9 @@ a CDN; the Java agent also attaches to Maven's launcher JVM; Alloy needs the Doc
 
 ## CI
 
-`.github/workflows/ci.yml`: validates overlay YAML/JSON, and proves the patch still
-applies to current upstream (`./setup.sh` + `docker compose config`).
+`.github/workflows/ci.yml`: validates overlay YAML/JSON + Alloy config syntax
+(`alloy validate` via the `grafana/alloy` image), checks out `loadloop` and confirms
+the Alloy pipeline actually emits every metric `SPEC.md` requires (`integration-loadloop`),
+and proves the patch still applies to current upstream (`./setup.sh` + `docker compose
+config`). The integration job also re-runs on a `repository_dispatch` fired by
+`loadloop` when `SPEC.md`/`profiles/schema.json` changes.

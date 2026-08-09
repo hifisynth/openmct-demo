@@ -2,7 +2,8 @@
 //   • Faro (browser)         -> logs to Loki, traces to Tempo + span metrics
 //   • OTLP (YAMCS Java agent, // k6)  -> traces to Tempo + span metrics, metrics, logs
 //   • Docker container logs   -> Loki
-// Span metrics (traces_spanmetrics_*) are what LoadLoop's extract_profile.py reads.
+// Span metrics (traces_spanmetrics_*) and service-graph metrics
+// (traces_service_graph_request_total) are what loadloop's extract_profile.py reads.
 
 logging { level = "info" }
 
@@ -34,6 +35,7 @@ otelcol.processor.batch "default" {
   output {
     traces = [
       otelcol.connector.spanmetrics.default.input,
+      otelcol.connector.servicegraph.default.input,
       otelcol.exporter.otlp.tempo.input,
     ]
   }
@@ -52,6 +54,11 @@ otelcol.connector.spanmetrics "default" {
     explicit { buckets = ["5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1s", "2s", "5s"] }
   }
 
+  output { metrics = [otelcol.exporter.prometheus.default.input] }
+}
+
+// ── Service-graph metrics (downstream fan-out, client->server) ──────
+otelcol.connector.servicegraph "default" {
   output { metrics = [otelcol.exporter.prometheus.default.input] }
 }
 
